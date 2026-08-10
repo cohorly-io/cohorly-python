@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cohorly"
-version = "0.1.0"
-description = "Official Cohorly server-side Python SDK (Mixpanel-style product analytics, self-hosted)"
+version = "0.2.0"
+description = "Official Cohorly server-side Python SDK (Mixpanel-style product analytics, hosted SaaS)"
 readme = "README.md"
 requires-python = ">=3.8"
 license = { text = "Apache-2.0" }
@@ -34,3 +34,16 @@ cohorly = ["py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py38"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+# pyflakes (F) catches real bugs (unused imports/vars, undefined names);
+# pycodestyle errors (E) catch syntax-level style issues. Kept lean for a
+# green baseline - widen to I/UP/B later once the team opts into the churn.
+select = ["E", "F"]
+# E501 line-too-long is stylistic; leave it to a formatter.
+ignore = ["E501"]

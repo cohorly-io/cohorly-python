@@ -1,19 +1,20 @@
 """Cohorly server-side Python SDK.
 
-Mirrors the mixpanel-python API surface, targeting a self-hosted Cohorly
+Mirrors the mixpanel-python API surface, targeting the hosted Cohorly
 server (`/track`, `/engage`, `/alias`).
 
 Basic usage::
 
     from cohorly import Cohorly
 
-    ch = Cohorly("YOUR_PROJECT_TOKEN", api_host="http://localhost:4000")
+    ch = Cohorly("YOUR_PROJECT_TOKEN", api_host="https://cohorly-service.velloalabs.com")
     ch.track("user-1", "Signed Up", {"plan": "pro"})
 """
 
 from __future__ import annotations
 
 import datetime
+import hashlib
 import json
 import random
 import time as _time_module
@@ -22,7 +23,7 @@ import urllib.request
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Type
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "Cohorly",
@@ -30,10 +31,13 @@ __all__ = [
     "BufferedConsumer",
     "CohorlyException",
     "DatetimeSerializer",
+    "evaluate_flag_locally",
+    "flag_bucket",
+    "flag_variant_hash",
     "__version__",
 ]
 
-DEFAULT_API_HOST = "http://localhost:4000"
+DEFAULT_API_HOST = "https://cohorly-service.velloalabs.com"
 
 # Retry contract shared by all Cohorly SDKs.
 BASE_RETRY_DELAY_SECONDS = 2.0
@@ -42,6 +46,87 @@ RETRY_JITTER = 0.2
 MAX_QUEUE_SIZE = 1000
 # Server rejects batches larger than 500 events.
 MAX_BATCH_SIZE = 500
+
+# Local flag evaluation (ADR-0011).
+LOCAL_EVALUATION_PATH = "/flags/local-evaluation"
+DEFAULT_FLAG_POLL_INTERVAL_SECONDS = 30.0
+EXPOSURE_EVENT = "$feature_flag_called"
+# parseInt("fffffffffffffff", 16) rounds to exactly 2 ** 60 as a double, which
+# is what apps/server/src/store.ts divides by - keep the two in lockstep.
+FLAG_HASH_DENOMINATOR = float(2**60)
+
+
+def _sha1_unit(value: str) -> float:
+    """The first 15 hex digits of sha1(value), scaled into [0, 1)."""
+    return int(hashlib.sha1(value.encode("utf-8")).hexdigest()[:15], 16) / (
+        FLAG_HASH_DENOMINATOR
+    )
+
+
+def flag_bucket(flag_key: str, distinct_id: str) -> float:
+    """Rollout bucket for a (flag, user) pair, in [0, 1)."""
+    return _sha1_unit("{}.{}".format(flag_key, distinct_id))
+
+
+def flag_variant_hash(flag_key: str, distinct_id: str) -> float:
+    """Variant-selection hash for a (flag, user) pair, in [0, 1)."""
+    return _sha1_unit("{}.{}variant".format(flag_key, distinct_id))
+
+
+def _select_variant(
+    flag_key: str, variants: List[Dict[str, Any]], distinct_id: str
+) -> Optional[Dict[str, Any]]:
+    """Walk variants in stored order over cumulative rolloutPct/100 ranges."""
+    if not variants:
+        return None
+    vhash = flag_variant_hash(flag_key, distinct_id)
+    cumulative = 0.0
+    for variant in variants:
+        cumulative += float(variant.get("rolloutPct", 0)) / 100.0
+        if vhash < cumulative:
+            return variant
+    # Float drift guard on the last boundary (sums are validated to exactly
+    # 100 at write time).
+    return variants[-1]
+
+
+def evaluate_flag_locally(
+    definition: Dict[str, Any], distinct_id: str
+) -> Optional[Dict[str, Any]]:
+    """Evaluate one flag definition in-process (ADR-0011).
+
+    Buckets on the RAW distinct_id - a local SDK cannot resolve the identity
+    cluster. Returns None when the definition cannot be decided locally (any
+    rule referencing a cohort), so the caller falls back to /flags/evaluate.
+    """
+    if not definition.get("active"):
+        return {"enabled": False, "variant": None, "payload": None, "reason": "inactive"}
+    key = str(definition.get("key", ""))
+    variants = list(definition.get("variants") or [])
+    for i, rule in enumerate(definition.get("rules") or []):
+        distinct_ids = rule.get("distinctIds")
+        # Server parity: an empty distinctIds list matches NOBODY (the server's
+        # truthy-array check skips everyone), never everybody.
+        if distinct_ids is not None and distinct_id not in distinct_ids:
+            continue
+        if rule.get("cohortId") is not None:
+            # Cohort membership is a server-side query; never guess locally.
+            return None
+        if flag_bucket(key, distinct_id) >= float(rule.get("rolloutPct", 0)) / 100.0:
+            continue
+        named = None
+        if rule.get("variant"):
+            named = next(
+                (v for v in variants if v.get("key") == rule.get("variant")), None
+            )
+        variant = named if named is not None else _select_variant(key, variants, distinct_id)
+        return {
+            "enabled": True,
+            "variant": variant.get("key") if variant else None,
+            "payload": variant.get("payload") if variant else None,
+            "reason": "rule:{}".format(i),
+        }
+    return {"enabled": False, "variant": None, "payload": None, "reason": "no_match"}
 
 
 class CohorlyException(Exception):
@@ -130,6 +215,7 @@ class Consumer:
         "events": "/track",
         "people": "/engage",
         "alias": "/alias",
+        "flags": "/flags/evaluate",
     }
 
     def __init__(
@@ -180,6 +266,38 @@ class Consumer:
     def flush(self) -> bool:
         """No-op for the synchronous consumer (messages are never buffered)."""
         return True
+
+    def request(self, endpoint: str, json_message: str) -> Any:
+        """POST one JSON message and return the parsed response body.
+
+        Same transport and retry behaviour as :meth:`send` - the difference is
+        that the response body is read and JSON-decoded, which read endpoints
+        (``/flags/evaluate``) need and the fire-and-forget write endpoints do
+        not. Never buffers, so :class:`BufferedConsumer` inherits it unchanged.
+        Raises :class:`CohorlyException` when the request permanently fails or
+        the server returns a body that is not JSON.
+        """
+        self._check_endpoint(endpoint)
+        url = self._request_url(endpoint)
+        failures = 0
+        while True:
+            response = self._post(url, json_message)
+            if response.ok:
+                try:
+                    return json.loads(response.body)
+                except ValueError as exc:
+                    raise CohorlyException(
+                        "POST {} returned a non-JSON body: {}".format(url, exc)
+                    ) from exc
+            if response.retryable and failures < self._retry_limit:
+                failures += 1
+                self._sleep(_backoff_delay(failures, response.retry_after, self._jitter))
+                continue
+            raise CohorlyException(
+                "POST {} failed (status={}): {}".format(
+                    url, response.status, response.body
+                )
+            )
 
     def _post(self, url: str, payload: str) -> _Response:
         data = payload.encode("utf-8")
@@ -336,6 +454,13 @@ class Cohorly:
         :class:`Consumer` pointed at ``api_host``. Pass a
         :class:`BufferedConsumer` for batching.
     :param serializer: JSON encoder class used to serialize messages.
+    :param flag_secret: project flag secret (ADR-0011). When set, flag
+        definitions are pulled from ``GET /flags/local-evaluation`` and flags
+        are evaluated in-process; without it every flag read is a request.
+    :param flag_poll_interval_seconds: how long fetched flag definitions stay
+        fresh (default 30). Refresh is lazy - no background thread is ever
+        started; a flag call whose definitions are older than the interval
+        refreshes them synchronously first.
     """
 
     def __init__(
@@ -344,10 +469,21 @@ class Cohorly:
         api_host: str = DEFAULT_API_HOST,
         consumer: Optional[Consumer] = None,
         serializer: Type[json.JSONEncoder] = DatetimeSerializer,
+        flag_secret: Optional[str] = None,
+        flag_poll_interval_seconds: float = DEFAULT_FLAG_POLL_INTERVAL_SECONDS,
+        request_timeout: float = 10.0,
     ) -> None:
         self._token = token
+        self._api_host = api_host.rstrip("/")
         self._consumer = consumer if consumer is not None else Consumer(api_host)
         self._serializer = serializer
+        self._flag_secret = flag_secret
+        self._flag_poll_interval = max(float(flag_poll_interval_seconds), 0.0)
+        self._request_timeout = request_timeout
+        self._flag_definitions: Optional[Dict[str, Dict[str, Any]]] = None
+        self._flag_definitions_at = 0.0
+        # Injection point for tests.
+        self._clock: Callable[[], float] = _time_module.time
 
     # -- events ------------------------------------------------------------
 
@@ -460,3 +596,180 @@ class Cohorly:
         if meta:
             record.update(meta)
         self._consumer.send("people", json_dumps(record, cls=self._serializer))
+
+    # -- feature flags -----------------------------------------------------
+
+    def _evaluate_flags(
+        self, distinct_id: str, flag_keys: Optional[List[str]] = None
+    ) -> Dict[str, Any]:
+        """POST /flags/evaluate and return the ``flags`` map.
+
+        Server-side semantics: there is no cache, every call is one request.
+        ``flag_keys`` (when given) asks the server to evaluate only those keys.
+        Propagates :class:`CohorlyException` on a failed request, like every
+        other call path in this SDK - flags are read synchronously, so a
+        failure is the caller's to handle (wrap the call if you want a
+        fail-open default).
+        """
+        if not distinct_id:
+            raise ValueError("distinct_id is required to evaluate feature flags")
+        body: Dict[str, Any] = {"distinct_id": distinct_id, "token": self._token}
+        if flag_keys is not None:
+            body["flag_keys"] = list(flag_keys)
+        payload = self._consumer.request(
+            "flags", json_dumps(body, cls=self._serializer)
+        )
+        flags = payload.get("flags") if isinstance(payload, dict) else None
+        return flags if isinstance(flags, dict) else {}
+
+    # -- local evaluation (ADR-0011) ---------------------------------------
+
+    def _fetch_flag_definitions(self) -> Optional[List[Dict[str, Any]]]:
+        """GET /flags/local-evaluation. None on any failure (never raises)."""
+        request = urllib.request.Request(
+            self._api_host + LOCAL_EVALUATION_PATH,
+            headers={"Authorization": "Bearer {}".format(self._flag_secret)},
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self._request_timeout) as raw:
+                payload = json.loads(raw.read().decode("utf-8", "replace"))
+        except Exception:
+            return None
+        flags = payload.get("flags") if isinstance(payload, dict) else None
+        return flags if isinstance(flags, list) else None
+
+    def _refresh_flag_definitions(self) -> None:
+        """Refresh definitions when they are missing or older than the interval.
+
+        Lazy by design: no thread is started, the refresh happens on the flag
+        call that finds them stale. A failed refresh keeps the stale
+        definitions (and resets the clock, so a broken endpoint is polled once
+        per interval rather than on every call).
+        """
+        if not self._flag_secret:
+            return
+        now = self._clock()
+        if (
+            self._flag_definitions_at
+            and now - self._flag_definitions_at < self._flag_poll_interval
+        ):
+            return
+        self._flag_definitions_at = now
+        flags = self._fetch_flag_definitions()
+        if flags is None:
+            return
+        self._flag_definitions = {
+            str(f.get("key")): f for f in flags if isinstance(f, dict) and f.get("key")
+        }
+
+    def _local_definition(self, key: str) -> Optional[Dict[str, Any]]:
+        """The locally-evaluable definition for ``key``, else None."""
+        self._refresh_flag_definitions()
+        if not self._flag_definitions:
+            return None
+        definition = self._flag_definitions.get(key)
+        if definition is None or not definition.get("localEvaluable"):
+            return None
+        return definition
+
+    def _flag_result(self, key: str, distinct_id: str) -> Optional[Dict[str, Any]]:
+        """One flag's evaluation - locally when possible, else remotely.
+
+        None means "no value determined" (unknown flag).
+        """
+        definition = self._local_definition(key)
+        if definition is not None:
+            local = evaluate_flag_locally(definition, distinct_id)
+            if local is not None:
+                return local
+        flag = self._evaluate_flags(distinct_id, [key]).get(key)
+        return flag if isinstance(flag, dict) else None
+
+    def _send_exposure(self, key: str, distinct_id: str, flag: Dict[str, Any]) -> None:
+        variant = flag.get("variant")
+        self.track(
+            distinct_id,
+            EXPOSURE_EVENT,
+            {
+                "$feature_flag": key,
+                "$feature_flag_response": (
+                    variant if variant is not None else bool(flag.get("enabled"))
+                ),
+            },
+        )
+
+    def _flag_result_with_exposure(
+        self, key: str, distinct_id: str, send_exposure_event: bool
+    ) -> Optional[Dict[str, Any]]:
+        flag = self._flag_result(key, distinct_id)
+        if send_exposure_event and flag is not None:
+            self._send_exposure(key, distinct_id, flag)
+        return flag
+
+    # -- public flag API ---------------------------------------------------
+
+    def is_feature_enabled(
+        self, key: str, distinct_id: str, send_exposure_event: bool = False
+    ) -> bool:
+        """Whether the flag is enabled for this user. False for unknown flags.
+
+        Raises CohorlyException if a remote evaluation request fails.
+        """
+        flag = self._flag_result_with_exposure(key, distinct_id, send_exposure_event)
+        return bool(flag.get("enabled")) if flag else False
+
+    def get_feature_flag(
+        self, key: str, distinct_id: str, send_exposure_event: bool = False
+    ) -> Any:
+        """The flag's variant key when it has one, else its enabled boolean.
+
+        False for unknown flags. Raises CohorlyException on request failure.
+        """
+        flag = self._flag_result_with_exposure(key, distinct_id, send_exposure_event)
+        if flag is None:
+            return False
+        variant = flag.get("variant")
+        return variant if variant is not None else bool(flag.get("enabled"))
+
+    def get_feature_flag_payload(
+        self, key: str, distinct_id: str, send_exposure_event: bool = False
+    ) -> Any:
+        """The matched variant's payload, or None when absent / flag unknown.
+
+        Raises CohorlyException if a remote evaluation request fails.
+        """
+        flag = self._flag_result_with_exposure(key, distinct_id, send_exposure_event)
+        return flag.get("payload") if flag else None
+
+    def get_all_flags(self, distinct_id: str) -> Dict[str, Any]:
+        """Every flag result for this user, keyed by flag key.
+
+        With definitions loaded, locally-evaluable flags are computed
+        in-process and the remainder (cohort-targeted flags) is fetched in a
+        single ``/flags/evaluate`` call; if that call fails those keys are
+        omitted rather than the whole read failing. Without definitions this
+        is one remote call, and it raises CohorlyException on failure.
+        """
+        self._refresh_flag_definitions()
+        if not self._flag_definitions:
+            return self._evaluate_flags(distinct_id)
+
+        out: Dict[str, Any] = {}
+        remote_keys: List[str] = []
+        for key, definition in self._flag_definitions.items():
+            local = (
+                evaluate_flag_locally(definition, distinct_id)
+                if definition.get("localEvaluable")
+                else None
+            )
+            if local is None:
+                remote_keys.append(key)
+            else:
+                out[key] = local
+        if remote_keys:
+            try:
+                out.update(self._evaluate_flags(distinct_id, remote_keys))
+            except CohorlyException:
+                pass
+        return out

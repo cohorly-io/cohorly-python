@@ -1,9 +1,11 @@
 # Cohorly Python SDK
 
 The official server-side Python SDK for [Cohorly](../../README.md), a
-self-hosted Mixpanel-style product analytics platform. The API mirrors
+hosted Mixpanel-style product analytics platform. The API mirrors
 `mixpanel-python`, so migrating existing code is mostly a matter of swapping
 the import and pointing at your Cohorly server.
+
+**Documentation:** [Python SDK reference](https://cohorly-docs.velloalabs.com/sdks/python) · [Quickstart](https://cohorly-docs.velloalabs.com/quickstart) · [HTTP API](https://cohorly-docs.velloalabs.com/api/ingestion)
 
 - Zero runtime dependencies (stdlib `urllib` only)
 - Python 3.8+, fully typed (`py.typed`)
@@ -27,7 +29,7 @@ pip install ./sdks/python
 ```python
 from cohorly import Cohorly
 
-ch = Cohorly("YOUR_PROJECT_TOKEN", api_host="http://localhost:4000")
+ch = Cohorly("YOUR_PROJECT_TOKEN", api_host="https://cohorly-service.velloalabs.com")
 
 # Track an event
 ch.track("user-1", "Signed Up", {"plan": "pro", "source": "landing"})
@@ -41,7 +43,7 @@ ch.people_set("user-1", {"$first_name": "Ada", "plan": "pro"})
 
 The project token comes from your Cohorly dashboard (Settings -> Projects).
 `api_host` is the base URL of your Cohorly server (default
-`http://localhost:4000`).
+`https://cohorly-service.velloalabs.com`).
 
 ## Tracking events
 
@@ -93,6 +95,30 @@ ch.people_update({"distinct_id": "user-1", "$set": {"x": 1}})  # raw op
 These map to the Cohorly `/engage` operations `$set`, `$set_once`, `$add`,
 `$unset`, `$delete`.
 
+> Note: `$unset`/`$delete` (so `people_unset`/`people_delete`) are destructive
+> and gated server-side: the server refuses them on the project token alone
+> (they need an org-owner or superadmin `Authorization` credential this SDK
+> does not send) and answers HTTP 200 with `{"status": 0, ..., "refused"}`.
+> Use the dashboard or the admin privacy API for profile removal.
+
+## Feature flags
+
+Flags are evaluated server-side on every call - there is no cache, so a change
+in the dashboard takes effect on the next call:
+
+```python
+if ch.is_feature_enabled("new-checkout", "user-123"):
+    ...
+
+ch.get_feature_flag("pricing-test", "user-123")          # "variant-b" or a bool
+ch.get_feature_flag_payload("pricing-test", "user-123")  # variant payload or None
+ch.get_all_flags("user-123")                             # {key: {enabled, variant, payload, reason}}
+```
+
+Unknown flags read as `False` / `None`. A failed evaluation raises
+`CohorlyException` (like every other call path here) - wrap the call if you
+want it to fail open.
+
 ## Consumers
 
 By default every call sends immediately via a synchronous `Consumer`. For
@@ -102,7 +128,7 @@ per request, server max 500) and implements the Cohorly retry contract:
 ```python
 from cohorly import Cohorly, BufferedConsumer
 
-consumer = BufferedConsumer(max_size=50, api_host="http://localhost:4000")
+consumer = BufferedConsumer(max_size=50, api_host="https://cohorly-service.velloalabs.com")
 ch = Cohorly("YOUR_PROJECT_TOKEN", consumer=consumer)
 
 for user in users:
