@@ -1,5 +1,17 @@
 # Cohorly Python SDK
 
+<!-- cohorly-mirror-notice:start -->
+> **This repository is a read-only mirror** of a private monorepo. Its
+> contents are generated on every release, so changes made here would be
+> overwritten.
+>
+> - Pull requests are not accepted for now.
+> - Bugs and questions: open an issue in this repository.
+> - Security vulnerabilities: follow [SECURITY.md](./SECURITY.md). Do not open
+>   a public issue.
+<!-- cohorly-mirror-notice:end -->
+
+
 The official server-side Python SDK for [Cohorly](../../README.md), a
 hosted Mixpanel-style product analytics platform. The API mirrors
 `mixpanel-python`, so migrating existing code is mostly a matter of swapping
